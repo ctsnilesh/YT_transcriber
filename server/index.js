@@ -95,6 +95,12 @@ function extractJSONFromHTML(html, marker) {
   return null;
 }
 
+// "1:27:41" / "12:05" / "0:42" → total seconds
+function parseDurationText(text) {
+  if (!text || !/^\d+(:\d{1,2})+$/.test(text)) return null;
+  return text.split(':').reduce((acc, n) => acc * 60 + parseInt(n, 10), 0) || null;
+}
+
 async function fetchPlaylistData(url) {
   const playlistId = extractPlaylistId(url);
   if (!playlistId) throw new Error('Invalid playlist URL — no list parameter found');
@@ -132,12 +138,21 @@ async function fetchPlaylistData(url) {
   const tabs = data?.contents?.twoColumnBrowseResultsRenderer?.tabs;
   const tabContent = tabs?.[0]?.tabRenderer?.content;
 
-  // Try two common paths
-  const listRenderer =
-    tabContent?.sectionListRenderer?.contents?.[0]?.itemSectionRenderer?.contents?.[0]?.playlistVideoListRenderer ||
-    tabContent?.richGridRenderer?.contents?.find?.(c => c.playlistVideoListRenderer)?.playlistVideoListRenderer;
+  // Flatten item nodes across all sections. YouTube ships two layouts:
+  //  • legacy: itemSectionRenderer → playlistVideoListRenderer → playlistVideoRenderer
+  //  • current (2026): itemSectionRenderer → lockupViewModel (videoId in contentId)
+  const sections =
+    tabContent?.sectionListRenderer?.contents ||
+    (tabContent?.richGridRenderer?.contents ? [{ itemSectionRenderer: { contents: tabContent.richGridRenderer.contents } }] : []);
 
-  const items = listRenderer?.contents;
+  const items = [];
+  for (const section of sections) {
+    const contents = section?.itemSectionRenderer?.contents || [];
+    for (const c of contents) {
+      if (c?.playlistVideoListRenderer?.contents) items.push(...c.playlistVideoListRenderer.contents);
+      else items.push(c);
+    }
+  }
 
   if (!items || items.length === 0) {
     // Could be empty or private — check for alerts
@@ -150,20 +165,35 @@ async function fetchPlaylistData(url) {
 
   const videos = items
     .map(item => {
+      // Legacy layout
       const v = item?.playlistVideoRenderer;
-      if (!v || !v.videoId) return null;
-      const title =
-        v.title?.runs?.[0]?.text ||
-        v.title?.simpleText ||
-        'Untitled';
-      return {
-        videoId: v.videoId,
-        title,
-        index: parseInt(v.index?.simpleText) || null,
-        durationSec: parseInt(v.lengthSeconds) || null,
-      };
+      if (v?.videoId) {
+        return {
+          videoId: v.videoId,
+          title: v.title?.runs?.[0]?.text || v.title?.simpleText || 'Untitled',
+          index: parseInt(v.index?.simpleText) || null,
+          durationSec: parseInt(v.lengthSeconds) || null,
+        };
+      }
+      // Current layout (lockupViewModel)
+      const lvm = item?.lockupViewModel;
+      if (lvm?.contentId && (lvm.contentType === 'LOCKUP_CONTENT_TYPE_VIDEO' || !lvm.contentType)) {
+        const badgeText = (lvm.contentImage?.thumbnailViewModel?.overlays || [])
+          .flatMap(o => o?.thumbnailBottomOverlayViewModel?.badges || [])
+          .map(b => b?.thumbnailBadgeViewModel?.text)
+          .find(t => /^\d+(:\d{1,2})+$/.test(t || ''));
+        return {
+          videoId: lvm.contentId,
+          title: lvm.metadata?.lockupMetadataViewModel?.title?.content || 'Untitled',
+          index: null,
+          durationSec: parseDurationText(badgeText),
+        };
+      }
+      return null;
     })
     .filter(Boolean);
+
+  if (videos.length === 0) throw new Error('PLAYLIST_EMPTY');
 
   // Metadata
   const meta = data?.metadata?.playlistMetadataRenderer;
@@ -172,6 +202,7 @@ async function fetchPlaylistData(url) {
     meta?.title ||
     header?.title?.simpleText ||
     header?.title?.runs?.[0]?.text ||
+    data?.header?.pageHeaderRenderer?.pageTitle ||
     'YouTube Playlist';
   const author =
     header?.ownerText?.runs?.[0]?.text ||

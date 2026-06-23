@@ -6,7 +6,7 @@
     "node": ">=18"
   },
   "scripts": {
-    "start": "node index.js"
+    "start": "node --use-system-ca index.js"
   },
   "dependencies": {
     "@distube/ytpl": "^1.2.4",
